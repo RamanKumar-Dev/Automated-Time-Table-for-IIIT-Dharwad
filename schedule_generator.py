@@ -24,6 +24,9 @@ class ScheduleGenerator:
         self.software_lab_rooms = []
         self.hardware_lab_rooms = []
         self.nonlab_rooms = []
+        self.c004_room = None  # Special room for combined classes only
+        self.shared_rooms = set()
+
         try:
             cls_df = self.dfs.get('classroom')
             if cls_df is not None and not cls_df.empty:
@@ -40,6 +43,7 @@ class ScheduleGenerator:
                         type_col = col
                 if name_col is None:
                     name_col = cls_df.columns[0]
+                    
                 for _, row in cls_df.iterrows():
                     room_name = str(row.get(name_col, '')).strip()
                     try:
@@ -47,8 +51,17 @@ class ScheduleGenerator:
                     except Exception:
                         capacity = 0
                     room_type = str(row.get(type_col, '')).strip().lower() if type_col is not None else ''
+                    
                     if room_name:
+                        # Special handling for C004 - combined class room only
+                        room_name_upper = room_name.upper()
+                        if room_name_upper == 'C004':
+                            self.c004_room = (room_name, capacity)
+                            self.shared_rooms.add(room_name_upper)
+                            continue
+                            
                         self.classrooms.append((room_name, capacity))
+                        
                         if 'lab' in room_type:
                             self.lab_rooms.append((room_name, capacity))
                             if 'software' in room_type or 'soft' in room_type:
@@ -56,18 +69,31 @@ class ScheduleGenerator:
                             if 'hardware' in room_type or 'hard' in room_type:
                                 self.hardware_lab_rooms.append((room_name, capacity))
                         else:
+                            # Normal classrooms (excluding C004)
                             self.nonlab_rooms.append((room_name, capacity))
+                
+                # Sort all room lists by capacity
                 self.classrooms.sort(key=lambda x: (x[1], x[0]))
                 self.lab_rooms.sort(key=lambda x: (x[1], x[0]))
                 self.software_lab_rooms.sort(key=lambda x: (x[1], x[0]))
                 self.hardware_lab_rooms.sort(key=lambda x: (x[1], x[0]))
                 self.nonlab_rooms.sort(key=lambda x: (x[1], x[0]))
-        except Exception:
+                
+                print(f"Room configuration loaded:")
+                print(f"  - C004 (Combined): {self.c004_room if self.c004_room else 'Not found'}")
+                print(f"  - Normal classrooms: {len(self.nonlab_rooms)}")
+                print(f"  - Software labs: {len(self.software_lab_rooms)}")
+                print(f"  - Hardware labs: {len(self.hardware_lab_rooms)}")
+                
+        except Exception as e:
+            print(f"Error loading classroom data: {e}")
             self.classrooms = []
             self.lab_rooms = []
             self.software_lab_rooms = []
             self.hardware_lab_rooms = []
             self.nonlab_rooms = []
+            self.c004_room = None
+            
         # Store minor slots per semester
         self.semester_minor_slots = {}
         # Store elective slots per semester, keyed by (semester_id, elective_code)
@@ -86,8 +112,8 @@ class ScheduleGenerator:
         self.scheduled_slots = {}  # Track all scheduled slots by semester+department
         self.scheduled_courses = {}  # Track when each course is scheduled
         self.actual_allocations = {}  # Track actual allocated counts: key=(semester_id, dept, session, course_code), value={'lectures': X, 'tutorials': Y, 'labs': Z}
-        self.assigned_rooms = {}
-        self.assigned_lab_rooms = {}
+        self.assigned_rooms = {}  # Track room assignments: key=(semester_id, dept, session, course_code) -> room_name
+        self.assigned_lab_rooms = {}  # Track lab room assignments: key=(semester_id, dept, session, course_code) -> room_name
         
     def _initialize_schedule(self):
         """Initialize an empty schedule with Days as rows and Time Slots as columns."""
@@ -242,6 +268,137 @@ class ScheduleGenerator:
         for slot in slots:
             schedule.loc[day, slot] = f"{course_code}{suffix}"
     
+    def _log_room_booking(self, semester_id, day, slot, room_name, department, course_code, session):
+        """Record a room booking so conflicts can be detected later."""
+        semester_key = f"sem_{semester_id}"
+        slot_key = (day, slot)
+        booking = {
+            'room': room_name,
+            'dept': department,
+            'course': str(course_code).strip(),
+            'session': session
+        }
+        if semester_key not in self.room_bookings:
+            self.room_bookings[semester_key] = {}
+        if slot_key not in self.room_bookings[semester_key]:
+            self.room_bookings[semester_key][slot_key] = []
+        self.room_bookings[semester_key][slot_key].append(booking)
+    
+    def _assign_room(self, day, slot, course_code, department, session, semester_id, is_lab=False, is_combined=False, required_capacity=0, slots=None):
+        """Assign a room for a course at the specified slots with specific rules."""
+        semester_key = f"sem_{semester_id}"
+        slot_sequence = slots if slots else [slot]
+        
+        def _room_available(room_name):
+            for slot_label in slot_sequence:
+                occ_key = (semester_key, day, slot_label)
+                if occ_key in self.room_occupancy and room_name in self.room_occupancy[occ_key]:
+                    return False
+            return True
+        
+        def _mark_room_usage(room_name, target_allocation):
+            for slot_label in slot_sequence:
+                occ_key = (semester_key, day, slot_label)
+                if occ_key not in self.room_occupancy:
+                    self.room_occupancy[occ_key] = set()
+                self.room_occupancy[occ_key].add(room_name)
+                if not room_name or room_name.upper() not in self.shared_rooms:
+                    self._log_room_booking(semester_id, day, slot_label, room_name, department, course_code, session)
+            target_allocation.append((day, slot, room_name))
+        
+        # RULE 1: Combined classes MUST use C004
+        if is_combined:
+            if self.c004_room:
+                room_name, room_capacity = self.c004_room
+                # Check capacity
+                if required_capacity > 0 and room_capacity < required_capacity:
+                    print(f"      WARNING: C004 capacity ({room_capacity}) insufficient for combined class {course_code} ({required_capacity} students)")
+                    return None
+                
+                allocation_key = (semester_id, department, session, course_code)
+                if allocation_key not in self.assigned_rooms:
+                    self.assigned_rooms[allocation_key] = []
+                
+                _mark_room_usage(room_name, self.assigned_rooms[allocation_key])
+                
+                print(f"      Assigned C004 for combined class {course_code} at {day} {slot}")
+                return room_name
+            else:
+                print(f"      ERROR: C004 not found for combined class {course_code}")
+                return None
+        
+        # RULE 2: Labs - Department specific assignment
+        if is_lab:
+            # CSE and DSAI get software labs
+            if department in ['CSE-A', 'CSE-B', 'CSE', 'DSAI']:
+                available_rooms = self.software_lab_rooms.copy()
+                lab_type = "software"
+            # ECE gets hardware labs
+            elif department in ['ECE']:
+                available_rooms = self.hardware_lab_rooms.copy()
+                lab_type = "hardware"
+            else:
+                # Default to all labs if department doesn't match
+                available_rooms = self.lab_rooms.copy()
+                lab_type = "any"
+            
+            # Filter out rooms already occupied at this time
+            filtered_rooms = []
+            for name, cap in available_rooms:
+                if _room_available(name):
+                    filtered_rooms.append((name, cap))
+            available_rooms = filtered_rooms
+            
+            # Sort by capacity (prefer smallest fitting room)
+            if required_capacity > 0:
+                fitting_rooms = [(name, cap) for name, cap in available_rooms if cap >= required_capacity]
+                if fitting_rooms:
+                    fitting_rooms.sort(key=lambda x: x[1])  # Sort by capacity ascending
+                    available_rooms = fitting_rooms
+            
+            # Select room (prefer smaller rooms for better utilization)
+            if available_rooms:
+                available_rooms.sort(key=lambda x: x[1])
+                selected_room = available_rooms[0][0]
+                
+                # Mark room as occupied
+                allocation_key = (semester_id, department, session, course_code)
+                if allocation_key not in self.assigned_lab_rooms:
+                    self.assigned_lab_rooms[allocation_key] = []
+                
+                _mark_room_usage(selected_room, self.assigned_lab_rooms[allocation_key])
+                
+                print(f"      Assigned {lab_type} lab {selected_room} for {course_code} at {day} {slot}")
+                return selected_room
+            else:
+                print(f"      WARNING: No {lab_type} lab available for {course_code} at {day} {slot}")
+                return None
+        
+        # RULE 3: Regular classes - Use normal classrooms (NOT C004)
+        available_rooms = [(name, cap) for name, cap in self.nonlab_rooms.copy() if name.upper() != 'C004']
+        available_rooms = [(name, cap) for name, cap in available_rooms if _room_available(name)]
+        
+        # Sort by capacity (prefer smallest fitting room)
+        if required_capacity > 0:
+            fitting_rooms = [(name, cap) for name, cap in available_rooms if cap >= required_capacity]
+            if fitting_rooms:
+                fitting_rooms.sort(key=lambda x: x[1])  # Sort by capacity ascending
+                available_rooms = fitting_rooms
+        
+        # Select room (prefer smaller rooms for better utilization)
+        if available_rooms:
+            available_rooms.sort(key=lambda x: x[1])
+            selected_room = available_rooms[0][0]
+            
+            allocation_key = (semester_id, department, session, course_code)
+            if allocation_key not in self.assigned_rooms:
+                self.assigned_rooms[allocation_key] = []
+            _mark_room_usage(selected_room, self.assigned_rooms[allocation_key])
+            
+            return selected_room
+        
+        return None
+    
     def _schedule_minor_classes(self, schedule, department, session, semester_id):
         """Schedule Minor subject classes ONLY in configured MINOR_SLOTS (e.g., 07:30-08:30 split).
         All departments/sections in a semester get the same minor slots."""
@@ -287,14 +444,176 @@ class ScheduleGenerator:
                 
                 self._mark_slots_busy_local(schedule, day, slots, MINOR_SUBJECT, 'Minor')
                 self._mark_slots_busy_global(day, slots, department, session, semester_id)
+                
                 assigned.append((day, start))
                 scheduled += 1
         # Save assigned slots for all departments in this semester
         if assigned:
             self.semester_minor_slots[semester_key] = assigned
 
-    def _schedule_lectures(self, schedule, course_code, lectures_per_week, department, session, semester_id, avoid_days=None):
-        """Schedule lecture sessions, returns list of (day, slot) tuples.
+    def _find_combined_slots(self, schedule, component, duration, department, session, semester_id, avoid_days=None):
+        """Find available slots for combined classes across all departments in the same group.
+        Returns list of (day, start_slot) tuples for combined scheduling."""
+        combined_slots = []
+        attempts = 0
+        max_attempts = 500
+        avoid_days = set(avoid_days or [])
+        regular_slots = [slot for slot in TEACHING_SLOTS if slot not in (MINOR_SLOTS + LUNCH_SLOTS)]
+        
+        # Get preferred start slots (ending at :30) and remaining slots
+        preferred_starts, remaining_starts = self._get_preferred_start_slots(duration, regular_slots)
+        
+        # Combine: preferred first, then remaining
+        all_possible_starts = preferred_starts + remaining_starts
+        
+        # Determine which departments can share combined slots
+        def _get_combined_group(dept_label):
+            if dept_label in {'CSE-A', 'CSE-B'}:
+                return 'CSE'
+            if dept_label in {'DSAI', 'ECE'}:
+                return 'DSAI_ECE'
+            return None
+        
+        group_key = _get_combined_group(department)
+        if not group_key:
+            return combined_slots
+        
+        while attempts < max_attempts:
+            attempts += 1
+            day = random.choice([d for d in DAYS if d not in avoid_days])
+            if not all_possible_starts:
+                break
+            start_slot = random.choice(all_possible_starts)
+            slots = self._get_consecutive_slots(start_slot, duration)
+            slots = [slot for slot in slots if slot in regular_slots]
+            
+            if len(slots) == duration:
+                # Check if slots are available for ALL departments in the group
+                all_available = True
+                for dept in DEPARTMENTS:
+                    if _get_combined_group(dept) == group_key:
+                        # Check local availability for each department
+                        dept_schedule = schedule  # We're working with current department's schedule
+                        if not self._is_time_slot_available_local(dept_schedule, day, slots):
+                            all_available = False
+                            break
+                        # Check global availability
+                        if not self._is_time_slot_available_global(day, slots, dept, session, semester_id):
+                            all_available = False
+                            break
+                
+                if all_available:
+                    combined_slots.append((day, start_slot))
+                    break
+        
+        return combined_slots
+
+    def _schedule_combined_class(self, schedule, course_code, component, duration, required_count, department, session, semester_id, avoid_days=None, required_capacity=0):
+        """Schedule combined class for all departments in the same group with C004 room allocation."""
+        scheduled_count = 0
+        scheduled_slots = []
+        assigned_rooms = []
+        
+        # Check if combined slots already exist for this course
+        def _get_combined_group(dept_label):
+            if dept_label in {'CSE-A', 'CSE-B'}:
+                return 'CSE'
+            if dept_label in {'DSAI', 'ECE'}:
+                return 'DSAI_ECE'
+            return None
+        
+        group_key = _get_combined_group(department)
+        course_key = str(course_code).strip()
+        is_lab = (component == 'Lab')
+        
+        # Check global combined slots first
+        if group_key:
+            global_key = ('GLOBAL', group_key, course_key, component)
+            assigned = self.global_combined_course_slots.get(global_key, [])
+            
+            if assigned and len(assigned) >= required_count:
+                # Use existing global slots
+                for day, start in assigned[:required_count]:
+                    slots = self._get_consecutive_slots(start, duration)
+                    self._mark_slots_busy_local(schedule, day, slots, course_code, component)
+                    self._mark_slots_busy_global(day, slots, department, session, semester_id)
+                    scheduled_slots.extend([(day, slot) for slot in slots])
+                    
+                    # Assign C004 for this combined class
+                    room = self._assign_room(day, start, course_code, department, session, semester_id, 
+                                          is_lab=is_lab, is_combined=True, required_capacity=required_capacity, slots=slots)
+                    if room:
+                        assigned_rooms.append(room)
+                    
+                    scheduled_count += 1
+                return scheduled_count, scheduled_slots, assigned_rooms
+            
+            # Check semester-specific combined slots
+            sem_key = (semester_id, course_key, component)
+            assigned = self.semester_combined_course_slots.get(sem_key, [])
+            
+            if assigned and len(assigned) >= required_count:
+                # Use existing semester slots
+                for day, start in assigned[:required_count]:
+                    slots = self._get_consecutive_slots(start, duration)
+                    self._mark_slots_busy_local(schedule, day, slots, course_code, component)
+                    self._mark_slots_busy_global(day, slots, department, session, semester_id)
+                    scheduled_slots.extend([(day, slot) for slot in slots])
+                    
+                    # Assign C004 for this combined class
+                    room = self._assign_room(day, start, course_code, department, session, semester_id, 
+                                          is_lab=is_lab, is_combined=True, required_capacity=required_capacity, slots=slots)
+                    if room:
+                        assigned_rooms.append(room)
+                    
+                    scheduled_count += 1
+                return scheduled_count, scheduled_slots, assigned_rooms
+        
+        # Find new combined slots
+        while scheduled_count < required_count:
+            combined_slots = self._find_combined_slots(schedule, component, duration, department, session, semester_id, avoid_days)
+            
+            if not combined_slots:
+                break
+            
+            day, start_slot = combined_slots[0]
+            slots = self._get_consecutive_slots(start_slot, duration)
+            
+            # Assign C004 first (before marking slots globally)
+            room = self._assign_room(day, start_slot, course_code, department, session, semester_id, 
+                                  is_lab=is_lab, is_combined=True, required_capacity=required_capacity, slots=slots)
+            
+            if room:  # C004 must be available for combined classes
+                # Mark slots for all departments in group
+                for dept in DEPARTMENTS:
+                    if _get_combined_group(dept) == group_key:
+                        self._mark_slots_busy_global(day, slots, dept, session, semester_id)
+                
+                # Mark locally for current department
+                self._mark_slots_busy_local(schedule, day, slots, course_code, component)
+                scheduled_slots.extend([(day, slot) for slot in slots])
+                scheduled_count += 1
+                assigned_rooms.append(room)
+                
+                # Store combined slot
+                if group_key:
+                    global_key = ('GLOBAL', group_key, course_key, component)
+                    if global_key not in self.global_combined_course_slots:
+                        self.global_combined_course_slots[global_key] = []
+                    self.global_combined_course_slots[global_key].append((day, start_slot))
+                    
+                    sem_key = (semester_id, course_key, component)
+                    if sem_key not in self.semester_combined_course_slots:
+                        self.semester_combined_course_slots[sem_key] = []
+                    self.semester_combined_course_slots[sem_key].append((day, start_slot))
+            else:
+                # C004 not available, try different slot
+                continue
+        
+        return scheduled_count, scheduled_slots, assigned_rooms
+
+    def _schedule_lectures(self, schedule, course_code, lectures_per_week, department, session, semester_id, avoid_days=None, is_combined=False, is_elective=False, is_minor=False, required_capacity=0):
+        """Schedule lecture sessions with room allocation, returns list of (day, slot) tuples.
         Prioritizes slots ending at :30, falls back to remaining slots if needed."""
         if lectures_per_week == 0:
             return []
@@ -305,6 +624,25 @@ class ScheduleGenerator:
         avoid_days = set(avoid_days or [])
         regular_slots = [slot for slot in TEACHING_SLOTS if slot not in (MINOR_SLOTS + LUNCH_SLOTS)]
 
+        # PRIORITY 1: Handle combined classes first
+        if is_combined:
+            scheduled_count, combined_slots, assigned_rooms = self._schedule_combined_class(
+                schedule, course_code, 'Lecture', LECTURE_DURATION, 
+                lectures_per_week, department, session, semester_id, avoid_days, required_capacity
+            )
+            if scheduled_count >= lectures_per_week:
+                return combined_slots
+            # If not all combined slots found, continue with regular scheduling for remaining
+        
+        # PRIORITY 2: Handle electives with common slots
+        if is_elective:
+            elective_slots = self._schedule_elective_classes(schedule, course_code, lectures_per_week, department, session, semester_id, avoid_days, required_capacity)
+            if elective_slots:
+                return elective_slots
+        
+        skip_room_assignment = is_elective or is_minor
+
+        # PRIORITY 3: Regular lecture scheduling
         # Get preferred start slots (ending at :30) and remaining slots
         preferred_starts, remaining_starts = self._get_preferred_start_slots(LECTURE_DURATION, regular_slots)
         
@@ -352,63 +690,26 @@ class ScheduleGenerator:
                     break
             
             if slots_available:
-                # Mark all slots as scheduled
-                for slot in slots:
-                    self._mark_slots_busy_local(schedule, day, [slot], course_code, 'Lecture')
-                    self._mark_slots_busy_global(day, [slot], department, session, semester_id)
-                    scheduled_slots.append((day, slot))
-                used_days.add(day)
-                avoid_days.add(day)
-                # Remove this combination from future consideration
-                all_combinations = [c for c in all_combinations if c != (day, start_slot, slots)]
+                room_available = True
+                if not skip_room_assignment:
+                    room = self._assign_room(day, start_slot, course_code, department, session, semester_id, 
+                                             is_lab=False, is_combined=False, required_capacity=required_capacity, slots=slots)
+                    room_available = room is not None
+                if room_available:
+                    for slot in slots:
+                        self._mark_slots_busy_local(schedule, day, [slot], course_code, 'Lecture')
+                        self._mark_slots_busy_global(day, [slot], department, session, semester_id)
+                        scheduled_slots.append((day, slot))
+                    used_days.add(day)
+                    avoid_days.add(day)
+                    all_combinations = [c for c in all_combinations if c != (day, start_slot, slots)]
 
         scheduled_count = len(scheduled_slots) // LECTURE_DURATION
         if scheduled_count < lectures_per_week:
             print(f"      WARNING: {course_code} - Only scheduled {scheduled_count}/{lectures_per_week} lectures (attempts: {attempts})")
         return scheduled_slots
 
-    def _schedule_lectures_tracked(self, schedule, course_code, lectures_per_week, department, session, semester_id):
-        """Schedule lectures and return the set of days used. Returns tuple (used_days, actual_scheduled_count).
-        Prioritizes slots ending at :30, falls back to remaining slots if needed."""
-        if lectures_per_week == 0:
-            return set(), 0
-        scheduled = 0
-        attempts = 0
-        max_attempts = 500  # Increased for better success rate
-        used_days = set()
-        regular_slots = [slot for slot in TEACHING_SLOTS if slot not in (MINOR_SLOTS + LUNCH_SLOTS)]
-        if not regular_slots:
-            return set(), 0
-        
-        # Get preferred start slots (ending at :30) and remaining slots
-        preferred_starts, remaining_starts = self._get_preferred_start_slots(LECTURE_DURATION, regular_slots)
-        # Combine: preferred first, then remaining
-        all_possible_starts = preferred_starts + remaining_starts
-        
-        while scheduled < lectures_per_week and attempts < max_attempts:
-            attempts += 1
-            available_days = [d for d in DAYS if d not in used_days]
-            if not available_days:
-                break
-            day = random.choice(available_days)
-            if not all_possible_starts:
-                break
-            start_slot = random.choice(all_possible_starts)
-            slots = self._get_consecutive_slots(start_slot, LECTURE_DURATION)
-            slots = [slot for slot in slots if slot in regular_slots]
-            if (len(slots) == LECTURE_DURATION and 
-                self._is_time_slot_available_local(schedule, day, slots) and
-                self._is_time_slot_available_global(day, slots, department, session, semester_id)):
-                self._mark_slots_busy_local(schedule, day, slots, course_code, 'Lecture')
-                self._mark_slots_busy_global(day, slots, department, session, semester_id)
-                used_days.add(day)
-                scheduled += 1
-        
-        if scheduled < lectures_per_week:
-            print(f"      WARNING: {course_code} - Only scheduled {scheduled}/{lectures_per_week} lectures (attempts: {attempts})")
-        return used_days, scheduled
-
-    def _schedule_elective_classes(self, schedule, course_code, elective_per_week, department, session, semester_id, avoid_days=None):
+    def _schedule_elective_classes(self, schedule, course_code, elective_per_week, department, session, semester_id, avoid_days=None, required_capacity=0):
         """Schedule elective classes at the same slot/day for all departments/sections in a semester.
         ALL electives in a semester must use the same time slots across ALL departments (CSE, DSAI, ECE).
         Returns list of (day, slot) tuples."""
@@ -502,6 +803,7 @@ class ScheduleGenerator:
             
             if (self._is_time_slot_available_local(schedule, day, slots) and
                 self._is_time_slot_available_global(day, slots, department, session, semester_id)):
+                
                 for slot in slots:
                     self._mark_slots_busy_local(schedule, day, [slot], course_code, 'Lecture')
                     self._mark_slots_busy_global(day, [slot], department, session, semester_id)
@@ -524,8 +826,8 @@ class ScheduleGenerator:
         if scheduled_count < elective_per_week:
             print(f"      WARNING: {course_code} - Only scheduled {scheduled_count}/{elective_per_week} elective classes (attempts: {attempts})")
         return scheduled_slots
-    
-    def _schedule_elective_tutorials(self, schedule, course_code, elective_tutorials_per_week, department, session, semester_id, avoid_days=None):
+
+    def _schedule_elective_tutorials(self, schedule, course_code, elective_tutorials_per_week, department, session, semester_id, avoid_days=None, required_capacity=0):
         """Schedule elective tutorials at the same slot/day for all departments/sections in a semester.
         ALL elective tutorials in a semester must use the same time slots across ALL departments (CSE-A, CSE-B, DSAI, ECE)
         for both Pre-Mid and Post-Mid sessions.
@@ -621,6 +923,7 @@ class ScheduleGenerator:
             
             if (self._is_time_slot_available_local(schedule, day, slots) and
                 self._is_time_slot_available_global(day, slots, department, session, semester_id)):
+                
                 for slot in slots:
                     self._mark_slots_busy_local(schedule, day, [slot], course_code, 'Tutorial')
                     self._mark_slots_busy_global(day, [slot], department, session, semester_id)
@@ -644,88 +947,9 @@ class ScheduleGenerator:
         if scheduled_count < elective_tutorials_per_week:
             print(f"      WARNING: {course_code} - Only scheduled {scheduled_count}/{elective_tutorials_per_week} elective tutorials (attempts: {attempts})")
         return scheduled_slots
-    
-    def _schedule_elective_classes_tracked(self, schedule, course_code, elective_per_week, department, session, semester_id):
-        """Schedule elective classes and return tuple (used_days, actual_scheduled_count).
-        Uses common elective slots for ALL departments in a semester.
-        Prioritizes slots ending at :30, falls back to remaining slots if needed."""
-        if elective_per_week == 0:
-            return set(), 0
-        scheduled = 0
-        attempts = 0
-        max_attempts = 500  # Increased for better success rate
-        semester_key = f"sem_{semester_id}"
-        common_elective_key = (semester_key, 'ALL_ELECTIVES')
-        elective_key = (semester_key, course_code)
-        used_days = set()
-        
-        # First check for common elective slots (all departments use same slots)
-        if common_elective_key in self.semester_elective_slots:
-            assigned = self.semester_elective_slots[common_elective_key]
-            for day, start in assigned:
-                slots = self._get_consecutive_slots(start, LECTURE_DURATION)
-                self._mark_slots_busy_local(schedule, day, slots, course_code, 'Lecture')
-                self._mark_slots_busy_global(day, slots, department, session, semester_id)
-                used_days.add(day)
-            scheduled = len(assigned)
-            # Also store under course-specific key for backward compatibility
-            self.semester_elective_slots[elective_key] = assigned
-            return used_days, scheduled
-        
-        # Check if this specific course has slots assigned (legacy support)
-        if elective_key in self.semester_elective_slots:
-            assigned = self.semester_elective_slots[elective_key]
-            # Promote to common slots
-            self.semester_elective_slots[common_elective_key] = assigned
-            for day, start in assigned:
-                slots = self._get_consecutive_slots(start, LECTURE_DURATION)
-                self._mark_slots_busy_local(schedule, day, slots, course_code, 'Lecture')
-                self._mark_slots_busy_global(day, slots, department, session, semester_id)
-                used_days.add(day)
-            scheduled = len(assigned)
-            return used_days, scheduled
 
-        regular_slots = [slot for slot in TEACHING_SLOTS if slot not in (MINOR_SLOTS + LUNCH_SLOTS)]
-        if not regular_slots:
-            return set(), 0
-        
-        # Get preferred start slots (ending at :30) and remaining slots
-        preferred_starts, remaining_starts = self._get_preferred_start_slots(LECTURE_DURATION, regular_slots)
-        # Combine: preferred first, then remaining
-        all_possible_starts = preferred_starts + remaining_starts
-
-        assigned = []
-        while scheduled < elective_per_week and attempts < max_attempts:
-            attempts += 1
-            available_days = [d for d in DAYS if d not in used_days]
-            if not available_days:
-                break
-            day = random.choice(available_days)
-            if not all_possible_starts:
-                break
-            start_slot = random.choice(all_possible_starts)
-            slots = self._get_consecutive_slots(start_slot, LECTURE_DURATION)
-            slots = [slot for slot in slots if slot in regular_slots]
-            if (len(slots) == LECTURE_DURATION and
-                self._is_time_slot_available_local(schedule, day, slots) and
-                self._is_time_slot_available_global(day, slots, department, session, semester_id)):
-                self._mark_slots_busy_local(schedule, day, slots, course_code, 'Lecture')
-                self._mark_slots_busy_global(day, slots, department, session, semester_id)
-                assigned.append((day, start_slot))
-                used_days.add(day)
-                scheduled += 1
-        if assigned:
-            # Store under common key so ALL electives in this semester use the same slots
-            self.semester_elective_slots[common_elective_key] = assigned
-            # Also store under course-specific key for backward compatibility
-            self.semester_elective_slots[elective_key] = assigned
-        
-        if scheduled < elective_per_week:
-            print(f"      WARNING: {course_code} - Only scheduled {scheduled}/{elective_per_week} elective classes (attempts: {attempts})")
-        return used_days, scheduled
-
-    def _schedule_tutorials(self, schedule, course_code, tutorials_per_week, department, session, semester_id, avoid_days=None):
-        """Schedule tutorial sessions, returns list of (day, slot) tuples.
+    def _schedule_tutorials(self, schedule, course_code, tutorials_per_week, department, session, semester_id, avoid_days=None, is_combined=False, is_elective=False, is_minor=False, required_capacity=0):
+        """Schedule tutorial sessions with room allocation, returns list of (day, slot) tuples.
         Prioritizes slots ending at :30, falls back to remaining slots if needed."""
         if tutorials_per_week == 0:
             return []
@@ -737,6 +961,25 @@ class ScheduleGenerator:
         avoid_days = set(avoid_days or [])
         regular_slots = [slot for slot in TEACHING_SLOTS if slot not in (MINOR_SLOTS + LUNCH_SLOTS)]
 
+        # PRIORITY 1: Handle combined classes first
+        if is_combined:
+            scheduled_count, combined_slots, assigned_rooms = self._schedule_combined_class(
+                schedule, course_code, 'Tutorial', TUTORIAL_DURATION, 
+                tutorials_per_week, department, session, semester_id, avoid_days, required_capacity
+            )
+            if scheduled_count >= tutorials_per_week:
+                return combined_slots
+            # If not all combined slots found, continue with regular scheduling for remaining
+        
+        skip_room_assignment = is_elective or is_minor
+
+        # PRIORITY 2: Handle electives with common slots
+        if is_elective:
+            elective_slots = self._schedule_elective_tutorials(schedule, course_code, tutorials_per_week, department, session, semester_id, avoid_days, required_capacity)
+            if elective_slots:
+                return elective_slots
+
+        # PRIORITY 3: Regular tutorial scheduling
         # Get preferred start slots (ending at :30) and remaining slots
         preferred_starts, remaining_starts = self._get_preferred_start_slots(TUTORIAL_DURATION, regular_slots)
         
@@ -772,17 +1015,27 @@ class ScheduleGenerator:
 
             day, start_slot, slots = random.choice(available_combos)
             
-            if (self._is_time_slot_available_local(schedule, day, slots) and
-                self._is_time_slot_available_global(day, slots, department, session, semester_id)):
-                
-                for slot in slots:
-                    self._mark_slots_busy_local(schedule, day, [slot], course_code, 'Tutorial')
-                    self._mark_slots_busy_global(day, [slot], department, session, semester_id)
-                    scheduled_slots.append((day, slot))
-                used_days.add(day)
-                avoid_days.add(day)
-                # Remove this combination from future consideration
-                all_combinations = [c for c in all_combinations if c != (day, start_slot, slots)]
+            room_available = True
+            slots_available = True
+            for slot in slots:
+                if not (self._is_time_slot_available_local(schedule, day, [slot]) and
+                        self._is_time_slot_available_global(day, [slot], department, session, semester_id)):
+                    slots_available = False
+                    break
+            
+            if slots_available:
+                if not skip_room_assignment:
+                    room = self._assign_room(day, start_slot, course_code, department, session, semester_id, 
+                                              is_lab=False, is_combined=False, required_capacity=required_capacity, slots=slots)
+                    room_available = room is not None
+                if room_available:
+                    for slot in slots:
+                        self._mark_slots_busy_local(schedule, day, [slot], course_code, 'Tutorial')
+                        self._mark_slots_busy_global(day, [slot], department, session, semester_id)
+                        scheduled_slots.append((day, slot))
+                    used_days.add(day)
+                    avoid_days.add(day)
+                    all_combinations = [c for c in all_combinations if c != (day, start_slot, slots)]
 
         scheduled_count = len(scheduled_slots) // TUTORIAL_DURATION
         if scheduled_count < tutorials_per_week:
@@ -790,8 +1043,8 @@ class ScheduleGenerator:
         
         return scheduled_slots
 
-    def _schedule_labs(self, schedule, course_code, labs_per_week, department, session, semester_id, avoid_days=None):
-        """Schedule lab sessions in regular time slots (multi-slot labs).
+    def _schedule_labs(self, schedule, course_code, labs_per_week, department, session, semester_id, avoid_days=None, is_combined=False, is_elective=False, is_minor=False, required_capacity=0):
+        """Schedule lab sessions in regular time slots (multi-slot labs) with department-specific lab allocation.
         Prioritizes slots ending at :30, falls back to remaining slots if needed.
         Returns list of (day, slot) tuples."""
         if labs_per_week == 0:
@@ -803,6 +1056,19 @@ class ScheduleGenerator:
         avoid_days = set(avoid_days or [])
         regular_slots = [slot for slot in TEACHING_SLOTS if slot not in (MINOR_SLOTS + LUNCH_SLOTS)]
         
+        # PRIORITY 1: Handle combined classes first
+        if is_combined:
+            scheduled_count, combined_slots, assigned_rooms = self._schedule_combined_class(
+                schedule, course_code, 'Lab', LAB_DURATION, 
+                labs_per_week, department, session, semester_id, avoid_days, required_capacity
+            )
+            if scheduled_count >= labs_per_week:
+                return combined_slots
+            # If not all combined slots found, continue with regular scheduling for remaining
+
+        skip_room_assignment = is_elective or is_minor
+
+        # PRIORITY 2: Department-specific lab scheduling
         # Get preferred start slots (ending at :30) and remaining slots
         preferred_starts, remaining_starts = self._get_preferred_start_slots(LAB_DURATION, regular_slots)
         
@@ -836,6 +1102,7 @@ class ScheduleGenerator:
             
             day, start_slot, slots = random.choice(available_combos)
             
+            room_available = True
             # Check if all slots are available
             all_available = True
             for slot in slots:
@@ -845,22 +1112,26 @@ class ScheduleGenerator:
                     break
             
             if all_available:
-                for slot in slots:
-                    self._mark_slots_busy_local(schedule, day, [slot], course_code, 'Lab')
-                    self._mark_slots_busy_global(day, [slot], department, session, semester_id)
-                    scheduled_slots.append((day, slot))
-                used_days.add(day)
-                avoid_days.add(day)
-                # Remove this combination from future consideration
-                all_combinations = [c for c in all_combinations if c != (day, start_slot, slots)]
-        
+                if not skip_room_assignment:
+                    room = self._assign_room(day, start_slot, course_code, department, session, semester_id, 
+                                             is_lab=True, is_combined=False, required_capacity=required_capacity, slots=slots)
+                    room_available = room is not None
+                if room_available:
+                    for slot in slots:
+                        self._mark_slots_busy_local(schedule, day, [slot], course_code, 'Lab')
+                        self._mark_slots_busy_global(day, [slot], department, session, semester_id)
+                        scheduled_slots.append((day, slot))
+                    used_days.add(day)
+                    avoid_days.add(day)
+                    all_combinations = [c for c in all_combinations if c != (day, start_slot, slots)]
+
         scheduled_count = len(scheduled_slots) // LAB_DURATION
         if scheduled_count < labs_per_week:
             print(f"      WARNING: {course_code} - Only scheduled {scheduled_count}/{labs_per_week} labs (attempts: {attempts})")
         return scheduled_slots
 
     def _schedule_course(self, schedule, course, department, session, semester_id):
-        """Schedule all components of a course based on LTPSC."""
+        """Schedule all components of a course based on LTPSC with proper room allocation."""
         course_code = course['Course Code']
         lectures_per_week = course['Lectures_Per_Week']
         tutorials_per_week = course['Tutorials_Per_Week']
@@ -882,6 +1153,7 @@ class ScheduleGenerator:
             elective_flag = False
         # Determine if HSS
         is_hss = ('HSS' in course_code_str) or ('HSS' in course_name_str)
+        is_minor_course = (MINOR_SUBJECT.upper() in course_code_str) or (MINOR_SUBJECT.upper() in course_name_str)
         
         # Read Combined Class column (handle multiple column name variants)
         combined_class_flag = False
@@ -892,12 +1164,19 @@ class ScheduleGenerator:
                 if combined_class_flag:
                     break
         
+        # Get student count for room capacity
+        registered_students = 0
+        if 'Registered Students' in course.index:
+            try:
+                registered_students = int(float(course.get('Registered Students', 0)))
+            except:
+                registered_students = 0
+        
         # IMPORTANT: Follow LTPSC strictly for ALL courses (including electives)
         # Do not override parsed weekly counts; use values from Excel (via parse_ltpsc)
         elective_status = " [ELECTIVE]" if elective_flag else ""
         combined_status = " [COMBINED]" if combined_class_flag else ""
-        print(f"      Scheduling {course_code}{elective_status}{combined_status}: L={lectures_per_week}, T={tutorials_per_week}, P={labs_per_week}")
-        skip_room_allocation = elective_flag or is_hss
+        print(f"      Scheduling {course_code}{elective_status}{combined_status}: L={lectures_per_week}, T={tutorials_per_week}, P={labs_per_week}, Students={registered_students}")
         
         # Track used days for this course scoped to semester+department+session
         scoped_key = (semester_id, department, session, course_code)
@@ -906,713 +1185,193 @@ class ScheduleGenerator:
 
         success_counts = {'lectures': 0, 'tutorials': 0, 'labs': 0}
         scheduled_slots = []
+        assigned_rooms = []
+        assigned_lab_rooms = []
 
-        # Before normal scheduling, if combined class slots already exist for this course, apply them first
-        def _get_combined_group(dept_label):
-            if dept_label in {'CSE-A', 'CSE-B'}:
-                return 'CSE'
-            if dept_label in {'DSAI', 'ECE'}:
-                return 'DSAI_ECE'
-            return None
-        group_key = _get_combined_group(department)
-
-        def _apply_existing_combined(component_name, duration, required_count):
-            if required_count == 0:
-                return 0, []
-            course_key = str(course_code).strip()
-            # For combined classes, check if slots already exist for the paired department group
-            # This ensures CSE-A and CSE-B share slots, and DSAI and ECE share slots
-            assigned = []
-            if group_key:
-                # First check global combined slots (shared across semesters and departments in group)
-                global_key = ('GLOBAL', group_key, course_key, component_name)
-                assigned = self.global_combined_course_slots.get(global_key, [])
-                
-                # If not found globally, check semester-specific combined slots
-                # Check for any department in the same group that might have scheduled this
-                if not assigned:
-                    # Check semester-specific slots (they're stored per course, not per department)
-                    sem_key = (semester_id, course_key, component_name)
-                    assigned = self.semester_combined_course_slots.get(sem_key, [])
-            else:
-                # No group key, check semester-specific only
-                sem_key = (semester_id, course_key, component_name)
-                assigned = self.semester_combined_course_slots.get(sem_key, [])
-            
-            applied = 0
-            applied_slots = []
-            for day, start_slot in assigned:
-                slots = self._get_consecutive_slots(start_slot, duration)
-                # Respect local/global availability to avoid overwriting
-                if (len(slots) == duration and
-                    self._is_time_slot_available_local(schedule, day, slots) and
-                    self._is_time_slot_available_global(day, slots, department, session, semester_id)):
-                    self._mark_slots_busy_local(schedule, day, slots, course_code, 'Lecture' if component_name=='Lecture' else ('Tutorial' if component_name=='Tutorial' else 'Lab'))
-                    self._mark_slots_busy_global(day, slots, department, session, semester_id)
-                    # Count each component instance, not each slot unit
-                    applied += 1
-                    applied_slots.extend([(day, s) for s in slots])
-                    if applied >= required_count:
-                        break
-            return applied, applied_slots
-
-        # Apply existing combined for labs, lectures, tutorials respectively
-        applied_lab_count, applied_lab_slots = _apply_existing_combined('Lab', LAB_DURATION, labs_per_week if labs_per_week else 0)
-        applied_lec_count, applied_lec_slots = _apply_existing_combined('Lecture', LECTURE_DURATION, lectures_per_week if lectures_per_week else 0)
-        applied_tut_count, applied_tut_slots = _apply_existing_combined('Tutorial', TUTORIAL_DURATION, tutorials_per_week if tutorials_per_week else 0)
-
-        labs_remaining = max(0, (labs_per_week or 0) - applied_lab_count)
-        lectures_remaining = max(0, (lectures_per_week or 0) - applied_lec_count)
-        tutorials_remaining = max(0, (tutorials_per_week or 0) - applied_tut_count)
-
-        # Initialize slot variables for both combined and regular scheduling
-        lec_slots = []
-        tut_slots = []
-        lab_slots = []
-
-        # If this is a combined class, use combined scheduling logic
-        if combined_class_flag and group_key:
-            print(f"      -> Scheduling COMBINED CLASS for {course_code} (group: {group_key})")
-            # Use combined class scheduling which ensures same slots for paired departments
-            combined_lec, combined_tut, combined_lab, combined_slot_list = self._assign_combined_slots(
-                course_code, semester_id, lectures_remaining, tutorials_remaining, labs_remaining, group_key
+        # PRIORITY 1: Schedule combined classes first
+        # This ensures combined classes get priority for available slots
+        avoid_days = set()
+        
+        # Schedule lectures
+        if lectures_per_week > 0:
+            lecture_slots = self._schedule_lectures(
+                schedule, course_code, lectures_per_week, department, session, semester_id,
+                avoid_days, is_combined=combined_class_flag, is_elective=elective_flag, 
+                is_minor=is_minor_course, required_capacity=registered_students
             )
-            
-            # Apply the combined slots to the schedule and extract meetings for room assignment
-            combined_lec_meetings = []
-            combined_tut_meetings = []
-            combined_lab_meetings = []
-            
-            for comp_name, day, start_slot in combined_slot_list:
-                duration = LECTURE_DURATION if comp_name == 'Lecture' else (TUTORIAL_DURATION if comp_name == 'Tutorial' else LAB_DURATION)
-                slots = self._get_consecutive_slots(start_slot, duration)
-                component_label = comp_name
-                self._mark_slots_busy_local(schedule, day, slots, course_code, component_label)
-                self._mark_slots_busy_global(day, slots, department, session, semester_id)
-                scheduled_slots.extend([(day, s) for s in slots])
-                
-                # Collect meetings for room assignment
-                for slot in slots:
-                    if comp_name == 'Lecture':
-                        combined_lec_meetings.append((day, slot))
-                    elif comp_name == 'Tutorial':
-                        combined_tut_meetings.append((day, slot))
-                    elif comp_name == 'Lab':
-                        combined_lab_meetings.append((day, slot))
-            
-            success_counts['lectures'] = applied_lec_count + combined_lec
-            success_counts['tutorials'] = applied_tut_count + combined_tut
-            success_counts['labs'] = applied_lab_count + combined_lab
-            
-            # Store combined meetings for room assignment
-            lec_slots = combined_lec_meetings
-            tut_slots = combined_tut_meetings
-            lab_slots = combined_lab_meetings
-        else:
-            # Regular scheduling (non-combined classes)
-            # Schedule components in priority order (labs first, then lectures, then tutorials), for remaining
-            # Avoid scheduling multiple events of same course on the same day
-            avoid_days = set(self.scheduled_courses.get(scoped_key, set()))
-
-            if labs_per_week > 0:
-                lab_slots = []
-                if labs_remaining > 0:
-                    lab_slots = self._schedule_labs(schedule, course_code, labs_remaining, department, session, semester_id, avoid_days=avoid_days)
-                success_counts['labs'] = applied_lab_count + (len(lab_slots) // LAB_DURATION)
-                scheduled_slots.extend(applied_lab_slots + lab_slots)
-
-            if lectures_per_week > 0:
-                if elective_flag:
-                    print(f"      -> Scheduling ELECTIVE lectures for {course_code}: {lectures_per_week} per week")
-                    lec_slots = []
-                    if lectures_remaining > 0:
-                        lec_slots = self._schedule_elective_classes(schedule, course_code, lectures_remaining, department, session, semester_id, avoid_days=avoid_days)
-                    success_counts['lectures'] = applied_lec_count + (len(lec_slots) // LECTURE_DURATION)
-                    if success_counts['lectures'] > 0:
-                        print(f"      -> Successfully scheduled {success_counts['lectures']} elective lecture(s) for {course_code}")
-                    else:
-                        print(f"      -> WARNING: Failed to schedule elective lectures for {course_code}")
-                else:
-                    lec_slots = []
-                    if lectures_remaining > 0:
-                        lec_slots = self._schedule_lectures(schedule, course_code, lectures_remaining, department, session, semester_id, avoid_days=avoid_days)
-                    success_counts['lectures'] = applied_lec_count + (len(lec_slots) // LECTURE_DURATION)
-                scheduled_slots.extend(applied_lec_slots + lec_slots)
-            elif elective_flag and lectures_per_week == 0:
-                # Log elective even if it has no lectures (might have labs or tutorials)
-                print(f"      -> NOTE: Elective {course_code} has 0 lectures (may have labs/tutorials only)")
-
-            if tutorials_per_week > 0:
-                tut_slots = []
-                if tutorials_remaining > 0:
-                    if elective_flag:
-                        print(f"      -> Scheduling ELECTIVE tutorials for {course_code}: {tutorials_per_week} per week")
-                        tut_slots = self._schedule_elective_tutorials(schedule, course_code, tutorials_remaining, department, session, semester_id, avoid_days=avoid_days)
-                        success_counts['tutorials'] = applied_tut_count + (len(tut_slots) // TUTORIAL_DURATION)
-                        if success_counts['tutorials'] > 0:
-                            print(f"      -> Successfully scheduled {success_counts['tutorials']} elective tutorial(s) for {course_code}")
-                        else:
-                            print(f"      -> WARNING: Failed to schedule elective tutorials for {course_code}")
-                    else:
-                        tut_slots = self._schedule_tutorials(schedule, course_code, tutorials_remaining, department, session, semester_id, avoid_days=avoid_days)
-                        success_counts['tutorials'] = applied_tut_count + (len(tut_slots) // TUTORIAL_DURATION)
-                else:
-                    success_counts['tutorials'] = applied_tut_count
-                scheduled_slots.extend(applied_tut_slots + tut_slots)
-
-        fully_scheduled = (
-            success_counts['lectures'] == lectures_per_week and
-            success_counts['tutorials'] == tutorials_per_week and
-            success_counts['labs'] == labs_per_week
-        )
-        partially_scheduled = any(x > 0 for x in success_counts.values())
+            scheduled_slots.extend(lecture_slots)
+            success_counts['lectures'] = len(lecture_slots) // LECTURE_DURATION
         
-        # Combined fallback disabled
+        # Schedule tutorials
+        if tutorials_per_week > 0:
+            tutorial_slots = self._schedule_tutorials(
+                schedule, course_code, tutorials_per_week, department, session, semester_id,
+                avoid_days, is_combined=combined_class_flag, is_elective=elective_flag,
+                is_minor=is_minor_course, required_capacity=registered_students
+            )
+            scheduled_slots.extend(tutorial_slots)
+            success_counts['tutorials'] = len(tutorial_slots) // TUTORIAL_DURATION
         
-        # After all scheduling (including combined), persist slot usage and scoped days
-        key = f"sem_{semester_id}"
-        slot_key = f"{department}_{session}"
-        if key not in self.scheduled_slots:
-            self.scheduled_slots[key] = {}
-        if slot_key not in self.scheduled_slots[key]:
-            self.scheduled_slots[key][slot_key] = set()
-        for day, slot in scheduled_slots:
-            self.scheduled_slots[key][slot_key].add((day, slot))
-            self.scheduled_courses[scoped_key].add(day)
-        # Assign rooms: labs in lab rooms; lectures/tutorials in non-lab rooms
-        # Extract component meetings from local variables if present
-        # Combine applied slots (from existing combined) with newly scheduled slots
-        lec_meetings = []
-        tut_meetings = []
-        lab_meetings = []
-        try:
-            lec_meetings = (applied_lec_slots or []) + (lec_slots or [])
-        except Exception:
-            pass
-        try:
-            tut_meetings = (applied_tut_slots or []) + (tut_slots or [])
-        except Exception:
-            pass
-        try:
-            lab_meetings = (applied_lab_slots or []) + (lab_slots or [])
-        except Exception:
-            pass
-        course_code_str = str(course_code).strip()
-        alloc_key = (semester_id, department, session, course_code_str)
+        # Schedule labs
+        if labs_per_week > 0:
+            lab_slots = self._schedule_labs(
+                schedule, course_code, labs_per_week, department, session, semester_id,
+                avoid_days, is_combined=combined_class_flag,
+                is_elective=elective_flag, is_minor=is_minor_course,
+                required_capacity=registered_students
+            )
+            scheduled_slots.extend(lab_slots)
+            success_counts['labs'] = len(lab_slots) // LAB_DURATION
 
-        # For combined classes, assign C004 (auditorium) room
-        if combined_class_flag:
-            # Combined classes always use C004 auditorium
-            c004_room = 'C004'
-            # Check if C004 exists in classrooms, if not add it
-            room_exists = any(room[0] == c004_room for room in self.classrooms)
-            if not room_exists:
-                # Add C004 as a large auditorium room
-                self.classrooms.append((c004_room, 240))  # 240-seater auditorium
-                self.nonlab_rooms.append((c004_room, 240))
-                self.classrooms.sort(key=lambda x: (x[1], x[0]))
-                self.nonlab_rooms.sort(key=lambda x: (x[1], x[0]))
-            
-            # Assign C004 to all combined class meetings
-            all_combined_meetings = []
-            if lec_meetings:
-                all_combined_meetings.extend(lec_meetings)
-            if tut_meetings:
-                all_combined_meetings.extend(tut_meetings)
-            if lab_meetings:
-                all_combined_meetings.extend(lab_meetings)
-            
-            # Always assign C004 room for combined classes, even if no meetings (shouldn't happen but ensure room is set)
-            if not hasattr(self, 'assigned_rooms'):
-                self.assigned_rooms = {}
-            if not hasattr(self, 'assigned_lab_rooms'):
-                self.assigned_lab_rooms = {}
-            self.assigned_rooms[alloc_key] = c004_room
-            if lab_meetings:
-                self.assigned_lab_rooms[alloc_key] = c004_room
-            
-            # Record room occupancy for all meetings
-            if all_combined_meetings:
-                semester_key = f"sem_{semester_id}"
-                for day, slot in all_combined_meetings:
-                    occ_key = (semester_key, day, slot)
-                    self.room_occupancy.setdefault(occ_key, set()).add(c004_room)
-                    self.room_bookings.setdefault(occ_key, []).append(
-                        (c004_room, department, str(course_code).strip(), session)
-                    )
-            
-            print(f"      -> Assigned C004 (auditorium) for combined class {course_code}")
-        else:
-            # Regular room allocation for non-combined classes
-            # Allocate lab rooms first
-            if lab_meetings:
-                if skip_room_allocation:
-                    if hasattr(self, 'assigned_lab_rooms') and alloc_key in self.assigned_lab_rooms:
-                        self.assigned_lab_rooms.pop(alloc_key, None)
-                else:
-                    self._allocate_lab_room_for_course(semester_id, department, session, course_code, lab_meetings)
-            # Allocate lecture/tutorial rooms (can be shared)
-            lt_meetings = []
-            if lec_meetings:
-                lt_meetings.extend(lec_meetings)
-            if tut_meetings:
-                lt_meetings.extend(tut_meetings)
-            if lt_meetings:
-                if skip_room_allocation:
-                    if hasattr(self, 'assigned_rooms') and alloc_key in self.assigned_rooms:
-                        self.assigned_rooms.pop(alloc_key, None)
-                else:
-                    self._allocate_room_for_course(semester_id, department, session, course_code, lt_meetings)
-        # Store actual allocated counts now that we are final on success_counts
-        self.actual_allocations[alloc_key] = {
+        # Get assigned rooms for this course
+        allocation_key = (semester_id, department, session, course_code)
+        if allocation_key in self.assigned_rooms:
+            assigned_rooms = [room_info[2] for room_info in self.assigned_rooms[allocation_key]]
+        if allocation_key in self.assigned_lab_rooms:
+            assigned_lab_rooms = [room_info[2] for room_info in self.assigned_lab_rooms[allocation_key]]
+
+        # Store actual allocation counts with room information
+        self.actual_allocations[allocation_key] = {
             'lectures': success_counts['lectures'],
             'tutorials': success_counts['tutorials'],
             'labs': success_counts['labs'],
-            'room': self.assigned_rooms.get(alloc_key, ''),
-            'lab_room': getattr(self, 'assigned_lab_rooms', {}).get(alloc_key, ''),
-            'combined_class': combined_class_flag
+            'combined_class': combined_class_flag,
+            'room': assigned_rooms[0] if assigned_rooms else '',
+            'lab_room': assigned_lab_rooms[0] if assigned_lab_rooms else ''
         }
-        # Report issues
-        if not fully_scheduled:
-            missing_parts = []
-            if success_counts['lectures'] < lectures_per_week:
-                missing_parts.append(f"{lectures_per_week - success_counts['lectures']}/{lectures_per_week} lectures")
-            if success_counts['tutorials'] < tutorials_per_week:
-                missing_parts.append(f"{tutorials_per_week - success_counts['tutorials']}/{tutorials_per_week} tutorials")
-            if success_counts['labs'] < labs_per_week:
-                missing_parts.append(f"{labs_per_week - success_counts['labs']}/{labs_per_week} labs")
-            if missing_parts:
-                print(f"      ERROR: {course_code} - Failed to schedule: {', '.join(missing_parts)}")
-        
-        return fully_scheduled, partially_scheduled, success_counts
 
-    def _assign_combined_slots(self, course_code, semester_id, rem_lec, rem_tut, rem_lab, group_key):
-        """Assign combined (240-seater) slots for remaining counts and store for all departments in the same pairing group.
-        Ensures only one combined class occurs at a time per semester per group."""
-        semester_key = f"sem_{semester_id}"
-        capacity_key = (semester_key, group_key)
-        if capacity_key not in self.semester_combined_capacity:
-            self.semester_combined_capacity[capacity_key] = set()
-        added = []
-        added_lec = added_tut = added_lab = 0
-        # If global combined slots already exist for this course, reuse them
-        course_key = str(course_code).strip()
-        reused = False
-        global_lec_key = ('GLOBAL', group_key, course_key, 'Lecture')
-        global_tut_key = ('GLOBAL', group_key, course_key, 'Tutorial')
-        global_lab_key = ('GLOBAL', group_key, course_key, 'Lab')
-        if ((rem_lec and global_lec_key in self.global_combined_course_slots) or
-            (rem_tut and global_tut_key in self.global_combined_course_slots) or
-            (rem_lab and global_lab_key in self.global_combined_course_slots)):
-            reused = True
-            def reuse(comp_name, needed, duration, gkey):
-                nonlocal added, added_lec, added_tut, added_lab
-                if not needed:
-                    return 0
-                assigned = self.global_combined_course_slots.get(gkey, [])
-                placed = 0
-                for day, start_slot in assigned:
-                    # Store under semester-specific map as well (for exporter lookups)
-                    self.semester_combined_course_slots.setdefault((semester_id, course_key, comp_name), []).append((day, start_slot))
-                    added.append((comp_name, day, start_slot))
-                    placed += 1
-                    if placed >= needed:
-                        break
-                return placed
-            if rem_lab:
-                added_lab += reuse('Lab', rem_lab, LAB_DURATION, global_lab_key)
-            if rem_lec:
-                added_lec += reuse('Lecture', rem_lec, LECTURE_DURATION, global_lec_key)
-            if rem_tut:
-                added_tut += reuse('Tutorial', rem_tut, TUTORIAL_DURATION, global_tut_key)
-            return added_lec, added_tut, added_lab, added
-        regular_slots = [slot for slot in TEACHING_SLOTS if slot not in (MINOR_SLOTS + LUNCH_SLOTS)]
-        # Helper to place N instances of a component with given duration
-        def place(component_name, n, duration):
-            nonlocal added
-            placed = 0
-            attempts = 0
-            max_attempts = 1500
-            
-            # Get preferred start slots (ending at :30) and remaining slots
-            preferred_starts, remaining_starts = self._get_preferred_start_slots(duration, regular_slots)
-            # Combine: preferred first, then remaining
-            all_possible_starts = preferred_starts + remaining_starts
-            
-            while placed < n and attempts < max_attempts:
-                attempts += 1
-                day = random.choice(DAYS)
-                start_slot = random.choice(all_possible_starts) if all_possible_starts else None
-                if start_slot is None:
-                    break
-                slots = self._get_consecutive_slots(start_slot, duration)
-                slots = [s for s in slots if s in regular_slots]
-                if len(slots) != duration:
-                    continue
-                # Combined capacity: none of the unit slots may be used by another combined class
-                capacity_free = all((day, s) not in self.semester_combined_capacity[capacity_key] for s in slots)
-                if not capacity_free:
-                    continue
-                # Reserve capacity
-                for s in slots:
-                    self.semester_combined_capacity[capacity_key].add((day, s))
-                # Save under course-specific combined slots
-                key = (semester_id, course_key, component_name)
-                self.semester_combined_course_slots.setdefault(key, []).append((day, start_slot))
-                # Also store globally so other semesters reuse same timing
-                gkey = ('GLOBAL', group_key, course_key, component_name)
-                self.global_combined_course_slots.setdefault(gkey, []).append((day, start_slot))
-                added.append((component_name, day, start_slot))
-                placed += 1
-            return placed
-        if rem_lab > 0:
-            added_lab = place('Lab', rem_lab, LAB_DURATION)
-        if rem_lec > 0:
-            added_lec = place('Lecture', rem_lec, LECTURE_DURATION)
-        if rem_tut > 0:
-            added_tut = place('Tutorial', rem_tut, TUTORIAL_DURATION)
-        return added_lec, added_tut, added_lab, added
+        # Store scheduled slots for conflict tracking
+        if scoped_key not in self.scheduled_slots:
+            self.scheduled_slots[scoped_key] = []
+        self.scheduled_slots[scoped_key].extend(scheduled_slots)
+        
+        # Track days used by this course
+        for day, slot in scheduled_slots:
+            self.scheduled_courses[scoped_key].add(day)
 
-    def generate_department_schedule(self, semester_id, department, session_type):
-        """Generate schedule for a specific department and session."""
-        print(f"    Generating {department} - {session_type}")
+        return success_counts
+
+    def generate_department_schedule(self, semester_id, department, session):
+        """Generate a complete weekly schedule for a department and session."""
+        print(f"\nGenerating schedule for {department} {session} (Semester {semester_id})")
         
-        # Initialize global slots for this semester if not exists
-        semester_key = f"sem_{semester_id}"
-        if semester_key not in self.semester_global_slots:
-            self.semester_global_slots[semester_key] = {}
+        # Initialize empty schedule
+        schedule = self._initialize_schedule()
         
-        # Get ALL courses for the semester (including duplicated CSE-B courses)
-        sem_courses_all = ExcelLoader.get_semester_courses(self.dfs, semester_id)
-        if sem_courses_all.empty:
-            print(f"    ERROR: No courses found for semester {semester_id} in the input file")
-            return self._initialize_schedule()
+        # Get courses for this department and session
+        sem_courses = ExcelLoader.get_semester_courses(self.dfs, semester_id)
+        if sem_courses.empty:
+            print(f"WARNING: No courses found for semester {semester_id}")
+            return schedule
         
-        # Enforce LTPSC strictly across the semester, get only LTPSC-valid courses (minors kept)
-        sem_courses_parsed = ExcelLoader.parse_ltpsc(sem_courses_all)
-        if sem_courses_parsed.empty:
-            print(f"    ERROR: No LTPSC-valid courses available for semester {semester_id}")
-            return self._initialize_schedule()
+        # Parse LTPSC
+        sem_courses = ExcelLoader.parse_ltpsc(sem_courses)
+        if sem_courses.empty:
+            print(f"WARNING: No valid courses after LTPSC parsing for semester {semester_id}")
+            return schedule
         
-        # Filter courses for this department (exact match)
-        if 'Department' in sem_courses_parsed.columns:
-            dept_mask = sem_courses_parsed['Department'].astype(str).str.contains(f"^{department}$", na=False, regex=True)
-            dept_courses = sem_courses_parsed[dept_mask].copy()
-            print(f"    Found {len(dept_courses)} LTPSC-valid courses for {department}")
+        # Filter for department
+        if 'Department' in sem_courses.columns:
+            dept_mask = sem_courses['Department'].astype(str).str.contains(f"^{department}$", na=False, regex=True)
+            dept_courses = sem_courses[dept_mask].copy()
         else:
-            dept_courses = sem_courses_parsed.copy()
-            print(f"    Department column not found; using all {len(dept_courses)} semester courses")
+            dept_courses = sem_courses.copy()
         
         if dept_courses.empty:
-            print(f"    WARNING: No courses found for {department} in semester {semester_id}")
-            return self._initialize_schedule()
+            print(f"WARNING: No courses found for {department} in semester {semester_id}")
+            return schedule
         
-        # Divide courses by session using the parsed semester-wide view for shared-course detection
-        pre_mid_courses, post_mid_courses = ExcelLoader.divide_courses_by_session(dept_courses, department, all_sem_courses=sem_courses_parsed)
+        # Divide by session
+        pre_mid_courses, post_mid_courses = ExcelLoader.divide_courses_by_session(dept_courses, department, all_sem_courses=sem_courses)
         
-        # Select courses for this session
-        if session_type == PRE_MID:
+        # Select appropriate session
+        if session == PRE_MID:
             session_courses = pre_mid_courses
         else:
             session_courses = post_mid_courses
         
         if session_courses.empty:
-            print(f"    WARNING: No courses for {department} in {session_type} session")
-            return self._initialize_schedule()
+            print(f"WARNING: No courses assigned to {department} {session} session")
+            return schedule
         
-        # Count electives in this session
-        elective_count = 0
-        elective_col_session = None
-        for colname in ['Elective (Yes/No)', 'Elective', 'Is Elective', 'Is_Elective']:
-            if colname in session_courses.columns:
-                elective_col_session = colname
-                break
-        if elective_col_session is not None:
-            elective_mask = session_courses[elective_col_session].astype(str).str.upper() == 'YES'
-            elective_count = elective_mask.sum()
-            if elective_count > 0:
-                elective_codes_list = session_courses[elective_mask]['Course Code'].dropna().astype(str).tolist()
-                print(f"    Found {elective_count} ELECTIVE course(s) in {department} {session_type}: {', '.join(elective_codes_list)}")
+        # Schedule minor classes first (early morning)
+        self._schedule_minor_classes(schedule, department, session, semester_id)
         
-        # Initialize schedule
-        schedule = self._initialize_schedule()
-        
-        # Schedule Minor subject first (ONLY in MINOR_SLOTS)
-        self._schedule_minor_classes(schedule, department, session_type, semester_id)
-        
-        # Track expected vs scheduled courses
-        expected_courses = set(session_courses['Course Code'].dropna().astype(str)) if 'Course Code' in session_courses.columns else set()
-        
-        # Schedule all department courses (in regular slots)
-        scheduled_courses = set()
-        fully_scheduled_courses = []
-        partially_scheduled_courses = []
-        failed_courses = []
-        
-        # Reorder courses: schedule those with existing global/semester combined slots first
-        def has_existing_combined(course_row):
-            code = str(course_row.get('Course Code', '')).strip()
-            if not code:
-                return 0
-            # Check global or semester-specific combined slots for any component
-            for comp in ['Lecture', 'Tutorial', 'Lab']:
-                if ('GLOBAL', code, comp) in self.global_combined_course_slots and self.global_combined_course_slots[('GLOBAL', code, comp)]:
-                    return 1
-                if (semester_id, code, comp) in self.semester_combined_course_slots and self.semester_combined_course_slots[(semester_id, code, comp)]:
-                    return 1
-            return 0
-        try:
-            session_courses = session_courses.sort_values(
-                by=session_courses.apply(has_existing_combined, axis=1),
-                ascending=False
-            )
-        except Exception:
-            pass
+        # Schedule each course
+        # Sort courses to ensure consistent scheduling order
+        # Combined classes and electives get priority
+        course_priority = []
+        regular_courses = []
         
         for _, course in session_courses.iterrows():
-            course_code = str(course.get('Course Code', ''))
-            if not course_code or course_code == 'nan':
-                continue
-                
-            fully_scheduled, partially_scheduled, counts = self._schedule_course(schedule, course, department, session_type, semester_id)
-            scheduled_courses.add(course_code)
+            # Check if combined class
+            combined_class_flag = False
+            for colname in ['Combined Class', 'COMBINED CLASS', 'Combined Class ', 'COMBINED CLASS ']:
+                if colname in course.index:
+                    combined_class_val = str(course.get(colname, '')).strip().upper()
+                    combined_class_flag = combined_class_val == 'YES'
+                    break
             
-            if fully_scheduled:
-                fully_scheduled_courses.append(course_code)
-            elif partially_scheduled:
-                partially_scheduled_courses.append(course_code)
+            # Check if elective
+            elective_flag = False
+            for colname in ['Elective (Yes/No)', 'Elective', 'Is Elective', 'Is_Elective']:
+                if colname in course.index:
+                    elective_flag = str(course.get(colname, '')).upper() == 'YES'
+                    if elective_flag:
+                        break
+            # Pattern overrides
+            course_code_str = str(course.get('Course Code', '')).upper()
+            course_name_str = str(course.get('Course Name', '')).upper()
+            if 'ELEC' in course_code_str or 'ELEC' in course_name_str:
+                elective_flag = True
+            if 'HSS' in course_code_str or 'HSS' in course_name_str:
+                elective_flag = False
+            
+            if combined_class_flag or elective_flag:
+                course_priority.append(course)
             else:
-                failed_courses.append(course_code)
+                regular_courses.append(course)
         
-        # Validate and report course allocation
-        missing_courses = expected_courses - scheduled_courses
-        if missing_courses:
-            print(f"    ERROR: {len(missing_courses)} courses were not scheduled: {', '.join(sorted(missing_courses))}")
+        # Schedule priority courses first (combined classes and electives)
+        print(f"  Scheduling {len(course_priority)} priority courses (combined/electives)...")
+        for course in course_priority:
+            self._schedule_course(schedule, course, department, session, semester_id)
         
-        # Print summary
-        print(f"    Schedule Summary for {department} - {session_type}:")
-        print(f"      Total courses expected: {len(expected_courses)}")
-        print(f"      Fully scheduled: {len(fully_scheduled_courses)}")
-        if partially_scheduled_courses:
-            print(f"      Partially scheduled: {len(partially_scheduled_courses)} ({', '.join(partially_scheduled_courses)})")
-        if failed_courses:
-            print(f"      Failed to schedule: {len(failed_courses)} ({', '.join(failed_courses)})")
+        # Schedule regular courses
+        print(f"  Scheduling {len(regular_courses)} regular courses...")
+        for course in regular_courses:
+            self._schedule_course(schedule, course, department, session, semester_id)
         
-        print(f"    Completed {department} - {session_type}")
-        
-        # Store schedule in the schedule object for later retrieval
-        schedule._department = department
-        schedule._session = session_type
-        schedule._semester_id = semester_id
-        
+        print(f"Schedule generated for {department} {session}")
         return schedule
     
-    def get_actual_allocations(self, semester_id, department, session_type, course_code):
-        """Get actual allocated counts for a specific course."""
-        alloc_key = (semester_id, department, session_type, course_code)
-        return self.actual_allocations.get(alloc_key, {'lectures': 0, 'tutorials': 0, 'labs': 0, 'room': '', 'lab_room': '', 'combined_class': False})
-
-    def _get_course_enrollment(self, semester_id, department, course_code):
-        """Registered students for this course in this department/semester."""
-        try:
-            df = self.dfs.get('course')
-            if df is None or df.empty:
-                return 0
-            sub = df.copy()
-            if 'Semester' in sub.columns:
-                sub['Semester'] = pd.to_numeric(sub['Semester'], errors='coerce')
-                sub = sub[sub['Semester'] == semester_id]
-            if 'Department' in sub.columns:
-                sub = sub[sub['Department'].astype(str).str.contains(f"^{department}$", na=False, regex=True)]
-            sub = sub[sub['Course Code'].astype(str) == str(course_code)]
-            if sub.empty:
-                return 0
-            for c in sub.columns:
-                cl = str(c).lower()
-                if any(k in cl for k in ['registered', 'students', 'strength', 'capacity']):
-                    val = pd.to_numeric(sub.iloc[0][c], errors='coerce')
-                    return int(val) if not pd.isna(val) else 0
-            return 0
-        except Exception:
-            return 0
-
-    def _allocate_room_for_course(self, semester_id, department, session, course_code, scheduled_slots):
-        """Allocate a room using classroom_data; prefer one room for all meetings."""
-        if not scheduled_slots or not self.classrooms:
-            return
-        semester_key = f"sem_{semester_id}"
-        meetings = sorted(set(scheduled_slots))
-        needed = self._get_course_enrollment(semester_id, department, course_code)
-        # Try single room for all meetings
-        chosen = None
-        for room_name, capacity in self.classrooms:
-            if capacity and needed and capacity < needed:
-                continue
-            ok = True
-            for day, slot in meetings:
-                used = self.room_occupancy.get((semester_key, day, slot), set())
-                if room_name in used:
-                    ok = False
-                    break
-            if ok:
-                chosen = room_name
-                break
-        if chosen:
-            for day, slot in meetings:
-                occ_key = (semester_key, day, slot)
-                self.room_occupancy.setdefault(occ_key, set()).add(chosen)
-                # record booking for validation
-                self.room_bookings.setdefault(occ_key, []).append(
-                    (chosen, department, str(course_code).strip(), session)
-                )
-            alloc_key = (semester_id, department, session, str(course_code).strip())
-            if not hasattr(self, 'assigned_rooms'):
-                self.assigned_rooms = {}
-            self.assigned_rooms[alloc_key] = chosen
-            return
-        # Otherwise allocate per meeting, final label VARIES
-        for day, slot in meetings:
-            occ_key = (semester_key, day, slot)
-            used = self.room_occupancy.get(occ_key, set())
-            allocated = None
-            for room_name, capacity in self.classrooms:
-                if capacity and needed and capacity < needed:
-                    continue
-                if room_name not in used:
-                    allocated = room_name
-                    break
-            if allocated is None:
-                # fallback ignoring capacity
-                for room_name, _ in self.classrooms:
-                    if room_name not in used:
-                        allocated = room_name
-                        break
-            if allocated:
-                self.room_occupancy.setdefault(occ_key, set()).add(allocated)
-                # record booking for validation
-                self.room_bookings.setdefault(occ_key, []).append(
-                    (allocated, department, str(course_code).strip(), session)
-                )
-        alloc_key = (semester_id, department, session, str(course_code).strip())
-        if not hasattr(self, 'assigned_rooms'):
-            self.assigned_rooms = {}
-        self.assigned_rooms[alloc_key] = 'VARIES'
-
-    def _are_side_by_side(self, room_a, room_b):
-        """Heuristic side-by-side: same alpha prefix and numeric suffix differs by 1."""
-        import re
-        def split_room(r):
-            r = str(r).replace(' ', '')
-            m = re.match(r'^([A-Za-z]+)(\d+)$', r)
-            if m:
-                return m.group(1), int(m.group(2))
-            prefix = ''.join([c for c in r if c.isalpha()])
-            digits = ''.join([c for c in r if c.isdigit()])
-            try:
-                return prefix, int(digits) if digits else None
-            except Exception:
-                return prefix, None
-        pa, na = split_room(room_a)
-        pb, nb = split_room(room_b)
-        return bool(pa and pa == pb and na is not None and nb is not None and abs(na - nb) == 1)
-
-    def _pick_lab_pool_for_department(self, department):
-        d = str(department).upper()
-        # CSE/DSAI -> software labs; ECE -> hardware labs
-        if any(k in d for k in ['CSE-A', 'CSE-B', 'CSE', 'DSAI', 'DS']):
-            if self.software_lab_rooms:
-                return self.software_lab_rooms
-        if 'ECE' in d and self.hardware_lab_rooms:
-            return self.hardware_lab_rooms
-        return self.lab_rooms if self.lab_rooms else self.classrooms
-
-    def _allocate_lab_room_for_course(self, semester_id, department, session, course_code, lab_meetings):
-        """Allocate labs: pick two side-by-side labs per meeting (40+40=80), specialized by department."""
-        if not lab_meetings or not (self.lab_rooms or self.classrooms):
-            return
-        semester_key = f"sem_{semester_id}"
-        meetings = sorted(set(lab_meetings))
-        needed = self._get_course_enrollment(semester_id, department, course_code)
-        pool = list(self._pick_lab_pool_for_department(department))
-        # Build candidate pairs (prefer side-by-side)
-        side_pairs = []
-        any_pairs = []
-        for i in range(len(pool)):
-            r1, _ = pool[i]
-            for j in range(i+1, len(pool)):
-                r2, _ = pool[j]
-                if self._are_side_by_side(r1, r2):
-                    side_pairs.append((r1, r2))
-                else:
-                    any_pairs.append((r1, r2))
-        def pairs_free_for_all(pair):
-            a, b = pair
-            for day, slot in meetings:
-                used = self.room_occupancy.get((semester_key, day, slot), set())
-                if a in used or b in used:
-                    return False
-            return True
-        chosen_pair = None
-        for p in side_pairs:
-            if pairs_free_for_all(p):
-                chosen_pair = p
-                break
-        if chosen_pair is None:
-            for p in any_pairs:
-                if pairs_free_for_all(p):
-                    chosen_pair = p
-                    break
-        if chosen_pair:
-            a, b = chosen_pair
-            for day, slot in meetings:
-                occ_key = (semester_key, day, slot)
-                self.room_occupancy.setdefault(occ_key, set()).update([a, b])
-                self.room_bookings.setdefault(occ_key, []).append((a, department, str(course_code).strip(), session))
-                self.room_bookings.setdefault(occ_key, []).append((b, department, str(course_code).strip(), session))
-            if not hasattr(self, 'assigned_lab_rooms'):
-                self.assigned_lab_rooms = {}
-            alloc_key = (semester_id, department, session, str(course_code).strip())
-            self.assigned_lab_rooms[alloc_key] = f"{a} + {b}"
-            return
-        # Per-meeting allocation (pair may vary)
-        used_labels = set()
-        for day, slot in meetings:
-            occ_key = (semester_key, day, slot)
-            used = self.room_occupancy.get(occ_key, set())
-            assigned_pair = None
-            # side-by-side first
-            for a, b in side_pairs:
-                if a not in used and b not in used:
-                    assigned_pair = (a, b)
-                    break
-            if assigned_pair is None:
-                free_rooms = [r for r, _ in pool if r not in used]
-                if len(free_rooms) >= 2:
-                    assigned_pair = (free_rooms[0], free_rooms[1])
-            if assigned_pair:
-                a, b = assigned_pair
-                self.room_occupancy.setdefault(occ_key, set()).update([a, b])
-                self.room_bookings.setdefault(occ_key, []).append((a, department, str(course_code).strip(), session))
-                self.room_bookings.setdefault(occ_key, []).append((b, department, str(course_code).strip(), session))
-                used_labels.add(f"{a} + {b}")
-        if not hasattr(self, 'assigned_lab_rooms'):
-            self.assigned_lab_rooms = {}
-        alloc_key = (semester_id, department, session, str(course_code).strip())
-        self.assigned_lab_rooms[alloc_key] = next(iter(used_labels)) if len(used_labels) == 1 else 'VARIES'
+    def get_actual_allocations(self, semester_id, department, session, course_code):
+        """Get actual number of classes allocated for a course."""
+        allocation_key = (semester_id, department, session, course_code)
+        return self.actual_allocations.get(allocation_key, {
+            'lectures': 0,
+            'tutorials': 0,
+            'labs': 0,
+            'combined_class': False,
+            'room': '',
+            'lab_room': ''
+        })
+    
     def validate_room_conflicts(self):
-        """Return a list of detected room conflicts: entries where the same room is booked more than once in the same (semester, day, slot)."""
+        """Validate room allocation conflicts across all schedules."""
         conflicts = []
-        for (sem_key, day, slot), bookings in self.room_bookings.items():
-            room_to_entries = {}
-            for room_name, dept, course_code, session in bookings:
-                room_to_entries.setdefault(room_name, []).append((dept, course_code, session))
-            for room_name, entries in room_to_entries.items():
-                if len(entries) > 1:
-                    conflicts.append({
-                        'semester': sem_key,
+        
+        for semester_key, semester_data in self.room_bookings.items():
+            for (day, slot), bookings in semester_data.items():
+                if len(bookings) > 1:
+                    # Multiple courses in same room at same time
+                    conflict = {
+                        'semester': semester_key,
                         'day': day,
                         'slot': slot,
-                        'room': room_name,
-                        'entries': entries
-                    })
+                        'room': bookings[0]['room'],
+                        'entries': [(b['dept'], b['course'], b['session']) for b in bookings]
+                    }
+                    conflicts.append(conflict)
+        
         return conflicts

@@ -15,13 +15,57 @@ from config import TARGET_SEMESTERS, REQUIRED_FILES, DEPARTMENTS
 
 class TimetableGenerator:
     """Main class to coordinate timetable generation from Excel files."""
-    
+
     def __init__(self):
         self.data_frames = None
         self.schedule_generator = None
         self.excel_exporter = None
         self.exam_scheduler = None
-    
+    # change for ui
+
+
+    def run(
+        self,
+        semesters,
+        departments,
+        generate_sem7,
+        generate_exam,
+        generate_seating,
+        log_callback=None
+    ):
+
+        self.departments = departments
+
+        def log(msg):
+            print(msg)
+            if log_callback:
+                log_callback(msg)
+
+        log("Starting Timetable Generator...")
+        self.setup_environment()
+        self.get_data_summary()
+
+        for sem in semesters:
+            log(f"Generating Semester {sem}")
+            self.excel_exporter.export_semester_timetable(sem)
+
+        if generate_sem7:
+            log("Generating Semester 7 timetable")
+            self.excel_exporter.export_semester7_timetable()
+
+        if generate_exam:
+            log("Generating Exam Timetable")
+            self.exam_scheduler.export_exam_timetable()
+
+        if generate_seating:
+            log("Generating Seating Arrangement")
+            seating = SeatingArrangementGenerator(self.data_frames, self.schedule_generator)
+            seating.generate_seating_arrangements()
+
+        log("All tasks completed successfully!")
+
+        # change for ui
+
     def setup_environment(self):
         """Set up the environment and load Excel data."""
         try:
@@ -31,9 +75,9 @@ class TimetableGenerator:
             print("Installing openpyxl...")
             os.system('pip install openpyxl -q')
             import openpyxl
-        
+
         FileManager.setup_directories ()
-        
+
         if not FileManager.check_input_files_exist():
             print("ERROR: Required Excel files are missing.")
             print("Please ensure the following Excel files are in the input directory:")
@@ -42,21 +86,21 @@ class TimetableGenerator:
             print("Input directory:", FileManager.INPUT_DIR)
             FileManager.list_input_files()
             raise Exception("Missing required Excel files")
-        
+
         self.data_frames = ExcelLoader.load_all_data()
         if self.data_frames is None:
             raise Exception("Failed to load data from Excel files")
-        
+
         self.schedule_generator = ScheduleGenerator(self.data_frames)
         self.excel_exporter = ExcelExporter(self.data_frames, self.schedule_generator)
         self.exam_scheduler = ExamScheduler(self.data_frames, self.schedule_generator)
         print("Environment setup completed")
-    
+
     def generate_timetables(self, semesters=None):
         """Generate timetables for specified semesters from Excel data."""
         if semesters is None:
             semesters = TARGET_SEMESTERS
-        
+
         print("\n" + "="*80)
         print("GENERATING TIMETABLES FROM EXCEL FILES")
         print(f"INPUT DIRECTORY: {FileManager.INPUT_DIR}")
@@ -65,7 +109,7 @@ class TimetableGenerator:
         print(f"TARGET SEMESTERS: {semesters}")
         print("SESSIONS: Pre-Mid, Post-Mid")
         print("="*80)
-        
+
         success_count = 0
         for semester in semesters:
             print(f"\n\nPROCESSING SEMESTER {semester}")
@@ -75,9 +119,9 @@ class TimetableGenerator:
                 print(f"SUCCESS: Semester {semester} completed successfully")
             else:
                 print(f"FAILED: Semester {semester} failed")
-        
+
         return success_count
-    
+
     def print_summary(self, success_count, total_semesters):
         """Print generation summary."""
         print("\n" + "="*80)
@@ -85,7 +129,7 @@ class TimetableGenerator:
             print("EXPORT COMPLETE!")
         else:
             print("EXPORT PARTIALLY COMPLETE!")
-        
+
         print(f"Generated {success_count}/{total_semesters} timetable files")
         print("\nEach Excel file contains:")
         for dept in DEPARTMENTS:
@@ -94,7 +138,7 @@ class TimetableGenerator:
         print("  - Course_Summary sheet")
         print(f"\nFiles saved in: {FileManager.OUTPUT_DIR}")
         print("="*80)
-    
+
     def get_data_summary(self):
         """Print summary of loaded Excel data."""
         if self.data_frames:
@@ -111,10 +155,11 @@ class TimetableGenerator:
                     course_df['Semester'] = pd.to_numeric(course_df['Semester'], errors='coerce')
                     course_df = course_df.dropna(subset=['Semester'])
                     course_df['Semester'] = course_df['Semester'].astype(int)
-                    
+
                     for semester in sorted(course_df['Semester'].unique()):
                         sem_courses = course_df[course_df['Semester'] == semester]
                         print(f"  Semester {semester}: {len(sem_courses)} courses")
+
 
 def main():
     """Main function to generate timetables from Excel files."""

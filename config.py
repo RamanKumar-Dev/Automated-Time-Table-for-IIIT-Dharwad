@@ -5,8 +5,8 @@ import os
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
-INPUT_DIR_PATH = "D:/nishaltt/sdtt_inputs" 
-OUTPUT_DIR_PATH ="D:/nishaltt/output" 
+INPUT_DIR_PATH = "/home/raman-kumar/Desktop/program/Python/project/generator/inputs" 
+OUTPUT_DIR_PATH ="/home/raman-kumar/Desktop/program/Python/project/generator/output" 
 
 # Use direct path if provided, otherwise use relative path
 if INPUT_DIR_PATH:
